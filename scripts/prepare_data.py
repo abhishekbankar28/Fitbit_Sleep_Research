@@ -1,7 +1,7 @@
 
 from pathlib import Path
-import pandas as pd
 import ast
+import pandas as pd
 
 # --------------------------------------------------
 # 1. PROJECT PATHS
@@ -18,7 +18,7 @@ TIMEZONE = "Europe/Berlin"
 
 
 # --------------------------------------------------
-# 2. LOAD THE LATEST CSV FILE
+# 2. LOAD THE LATEST API EXPORT
 # --------------------------------------------------
 
 def load_latest(pattern):
@@ -36,8 +36,12 @@ def load_latest(pattern):
     return pd.read_csv(latest_file)
 
 
+def to_number(series):
+    return pd.to_numeric(series, errors="coerce")
+
+
 # --------------------------------------------------
-# 3. CREATE LOCAL DATE FROM CIVIL TIME
+# 3. PROCESS DAILY ACTIVITY METRICS
 # --------------------------------------------------
 
 def create_civil_date(df, prefix):
@@ -49,167 +53,131 @@ def create_civil_date(df, prefix):
     ]
 
     if not all(col in df.columns for col in columns):
-        raise ValueError(
-            f"Missing civil date columns for {prefix}"
-        )
+        raise ValueError(f"Missing date columns for {prefix}")
 
-    date_values = pd.DataFrame({
-        "year": pd.to_numeric(df[columns[0]], errors="coerce"),
-        "month": pd.to_numeric(df[columns[1]], errors="coerce"),
-        "day": pd.to_numeric(df[columns[2]], errors="coerce")
+    dates = pd.DataFrame({
+        "year": to_number(df[columns[0]]),
+        "month": to_number(df[columns[1]]),
+        "day": to_number(df[columns[2]])
     })
 
-    return pd.to_datetime(date_values).dt.strftime("%Y-%m-%d")
+    return pd.to_datetime(dates).dt.strftime("%Y-%m-%d")
 
 
-# --------------------------------------------------
-# 4. PROCESS STEPS
-# --------------------------------------------------
+def process_simple_activity(data_type, prefix, value_column, output_column):
 
-def process_steps():
+    df = load_latest(f"{data_type}_*.csv")
 
-    df = load_latest("steps_*.csv")
-
-    if df is None:
+    if df is None or df.empty:
         return None
 
-    df["date"] = create_civil_date(df, "steps")
+    df["date"] = create_civil_date(df, prefix)
+    df[output_column] = to_number(df[value_column])
 
-    df["steps"] = pd.to_numeric(
-        df["steps.count"], errors="coerce"
+    return (
+        df.groupby("date", as_index=False)[output_column]
+        .sum(min_count=1)
     )
 
-    daily = (
-        df.groupby("date", as_index=False)["steps"]
-        .sum()
-    )
-
-    return daily
-
-
-# --------------------------------------------------
-# 5. PROCESS ACTIVE ZONE MINUTES
-# --------------------------------------------------
-
-def process_active_zone_minutes():
-
-    df = load_latest("active-zone-minutes_*.csv")
-
-    if df is None:
-        return None
-
-    df["date"] = create_civil_date(df, "activeZoneMinutes")
-
-    df["active_zone_minutes"] = pd.to_numeric(
-        df["activeZoneMinutes.activeZoneMinutes"],
-        errors="coerce"
-    )
-
-    daily = (
-        df.groupby("date", as_index=False)["active_zone_minutes"]
-        .sum()
-    )
-
-    return daily
-
-
-# --------------------------------------------------
-# 6. PROCESS ACTIVE ENERGY
-# --------------------------------------------------
-
-def process_energy():
-
-    df = load_latest("active-energy-burned_*.csv")
-
-    if df is None:
-        return None
-
-    df["date"] = create_civil_date(df, "activeEnergyBurned")
-
-    df["active_energy_kcal"] = pd.to_numeric(
-        df["activeEnergyBurned.kcal"],
-        errors="coerce"
-    )
-
-    daily = (
-        df.groupby("date", as_index=False)["active_energy_kcal"]
-        .sum()
-    )
-
-    return daily
-
-
-# --------------------------------------------------
-# 7. PROCESS EXERCISE SESSIONS
-# --------------------------------------------------
 
 def seconds_from_value(value):
 
     if pd.isna(value):
         return None
 
-    return pd.to_timedelta(str(value)).total_seconds()
+    try:
+        return pd.to_timedelta(str(value)).total_seconds()
+    except (ValueError, TypeError):
+        return None
 
 
 def process_exercise():
 
     df = load_latest("exercise_*.csv")
 
-    if df is None:
+    if df is None or df.empty:
         return None
 
-    # Convert UTC timestamps to German local time
+    required = [
+        "exercise.interval.startTime",
+        "exercise.activeDuration",
+        "dataPointName"
+    ]
+
+    missing = [col for col in required if col not in df.columns]
+
+    if missing:
+        raise ValueError(f"Missing exercise columns: {missing}")
+
+    # Remove repeated exercise records within this export.
+    if "dataPointName" in df.columns:
+        df = df.drop_duplicates(
+            subset=["dataPointName"],
+            keep="last"
+        )
+
     start = pd.to_datetime(
         df["exercise.interval.startTime"],
-        utc=True
+        utc=True,
+        errors="coerce"
     ).dt.tz_convert(TIMEZONE)
 
     df["date"] = start.dt.strftime("%Y-%m-%d")
 
-    df["exercise_duration_seconds"] = (
+    df["duration_seconds"] = (
         df["exercise.activeDuration"].apply(seconds_from_value)
     )
 
-    df["exercise_distance_km"] = (
-        pd.to_numeric(
-            df["exercise.metricsSummary.distanceMillimeters"],
-            errors="coerce"
-        ) / 1_000_000
-    )
+    distance_col = "exercise.metricsSummary.distanceMillimeters"
+    calories_col = "exercise.metricsSummary.caloriesKcal"
 
-    df["exercise_calories_kcal"] = pd.to_numeric(
-        df["exercise.metricsSummary.caloriesKcal"],
-        errors="coerce"
-    )
+    if distance_col in df.columns:
+        df["distance_km"] = to_number(df[distance_col]) / 1_000_000
+    else:
+        df["distance_km"] = pd.NA
+
+    if calories_col in df.columns:
+        df["calories_kcal"] = to_number(df[calories_col])
+    else:
+        df["calories_kcal"] = pd.NA
+
+    df = df.dropna(subset=["date"])
 
     daily = df.groupby("date", as_index=False).agg(
-        exercise_sessions=("dataPointName", "count"),
-        exercise_duration_seconds=(
-            "exercise_duration_seconds", "sum"
-        ),
-        exercise_distance_km=("exercise_distance_km", "sum"),
-        exercise_calories_kcal=("exercise_calories_kcal", "sum")
+        exercise_sessions=("dataPointName", "nunique"),
+        exercise_duration_seconds=("duration_seconds", "sum"),
+        exercise_distance_km=("distance_km", "sum"),
+        exercise_calories_kcal=("calories_kcal", "sum")
     )
 
     daily["exercise_duration_minutes"] = (
         daily["exercise_duration_seconds"] / 60
     )
 
-    daily = daily.drop(columns=["exercise_duration_seconds"])
+    return daily.drop(columns=["exercise_duration_seconds"])
 
-    return daily
-
-
-# --------------------------------------------------
-# 8. COMBINE DAILY ACTIVITY DATA
-# --------------------------------------------------
 
 def combine_activity():
 
     datasets = [
-        process_steps(),
-        process_active_zone_minutes(),
-        process_energy(),
+        process_simple_activity(
+            "steps",
+            "steps",
+            "steps.count",
+            "steps"
+        ),
+        process_simple_activity(
+            "active-zone-minutes",
+            "activeZoneMinutes",
+            "activeZoneMinutes.activeZoneMinutes",
+            "active_zone_minutes"
+        ),
+        process_simple_activity(
+            "active-energy-burned",
+            "activeEnergyBurned",
+            "activeEnergyBurned.kcal",
+            "active_energy_kcal"
+        ),
         process_exercise()
     ]
 
@@ -217,36 +185,26 @@ def combine_activity():
 
     if not datasets:
         print("No activity datasets available.")
-        return
+        return pd.DataFrame(columns=["date"])
 
     daily = datasets[0]
 
     for df in datasets[1:]:
-        daily = daily.merge(
-            df,
-            on="date",
-            how="outer"
-        )
+        daily = daily.merge(df, on="date", how="outer")
 
-    daily = daily.sort_values("date")
+    daily["date"] = pd.to_datetime(
+        daily["date"],
+        errors="coerce"
+    ).dt.strftime("%Y-%m-%d")
 
-    output_file = OUTPUT_DIR / "daily_activity.csv"
+    daily = daily.dropna(subset=["date"])
+    daily = daily.sort_values("date").reset_index(drop=True)
 
-    daily.to_csv(
-        output_file,
-        index=False,
-        encoding="utf-8-sig"
-    )
-
-    print("\nDaily activity dataset saved:")
-    print(output_file)
-
-    print("\nDaily activity preview:")
-    print(daily.head(10).to_string(index=False))
+    return daily
 
 
 # --------------------------------------------------
-# 9. PREPARE SLEEP RECORDS FOR REVIEW
+# 4. PROCESS SLEEP RECORDS
 # --------------------------------------------------
 
 def extract_stage_minutes(value):
@@ -272,80 +230,80 @@ def extract_stage_minutes(value):
         }
 
         for stage in stages:
-            stage_type = stage.get("type")
-            column = mapping.get(stage_type)
+            column = mapping.get(stage.get("type"))
 
             if column:
                 result[column] = float(stage["minutes"])
 
-    except (ValueError, SyntaxError, TypeError):
+    except (ValueError, SyntaxError, TypeError, KeyError):
         pass
 
     return result
+
+
+def convert_bool(value):
+
+    if isinstance(value, bool):
+        return value
+
+    if pd.isna(value):
+        return False
+
+    return str(value).strip().lower() in ("true", "1", "yes")
 
 
 def process_sleep():
 
     df = load_latest("sleep_data_*.csv")
 
-    if df is None:
-        return
+    if df is None or df.empty:
+        print("No sleep records available.")
+        return pd.DataFrame()
 
-    # Convert sleep timestamps to German local time
     start = pd.to_datetime(
         df["sleep.interval.startTime"],
-        utc=True
+        utc=True,
+        errors="coerce"
     ).dt.tz_convert(TIMEZONE)
 
     end = pd.to_datetime(
         df["sleep.interval.endTime"],
-        utc=True
+        utc=True,
+        errors="coerce"
     ).dt.tz_convert(TIMEZONE)
 
-    # Use wake-up date for assigning the sleep record
+    # Assign sleep to the date on which the user woke up.
     df["date"] = end.dt.strftime("%Y-%m-%d")
 
     df["sleep_start_local"] = start.astype(str)
     df["sleep_end_local"] = end.astype(str)
 
-    # Keep main sleep and nap information
-    df["is_main_sleep"] = df["sleep.metadata.mainSleep"]
-    df["is_nap"] = df["sleep.metadata.nap"]
-
-    df["sleep_duration_minutes"] = pd.to_numeric(
-        df["sleep.summary.minutesAsleep"],
-        errors="coerce"
+    df["is_main_sleep"] = (
+        df["sleep.metadata.mainSleep"].apply(convert_bool)
     )
 
-    df["sleep_period_minutes"] = pd.to_numeric(
-        df["sleep.summary.minutesInSleepPeriod"],
-        errors="coerce"
+    df["is_nap"] = (
+        df["sleep.metadata.nap"].apply(convert_bool)
     )
 
-    df["sleep_latency_minutes"] = pd.to_numeric(
-        df["sleep.summary.minutesToFallAsleep"],
-        errors="coerce"
-    )
+    numeric_columns = {
+        "sleep_duration_minutes": "sleep.summary.minutesAsleep",
+        "sleep_period_minutes": "sleep.summary.minutesInSleepPeriod",
+        "sleep_latency_minutes": "sleep.summary.minutesToFallAsleep",
+        "sleep_awake_minutes": "sleep.summary.minutesAwake"
+    }
 
-    df["sleep_awake_minutes"] = pd.to_numeric(
-        df["sleep.summary.minutesAwake"],
-        errors="coerce"
-    )
+    for output_column, source_column in numeric_columns.items():
+        df[output_column] = to_number(df[source_column])
 
-    # Extract sleep stages
     stage_data = df["sleep.summary.stagesSummary"].apply(
         extract_stage_minutes
     )
 
-    stage_df = pd.DataFrame(stage_data.tolist())
+    stage_df = pd.DataFrame(stage_data.tolist(), index=df.index)
+    df = pd.concat([df, stage_df], axis=1)
 
-    df = pd.concat(
-        [df.reset_index(drop=True), stage_df],
-        axis=1
-    )
-
-    # Select useful columns while preserving original record ID
-    output_columns = [
+    columns = [
         "dataPointName",
         "date",
         "sleep_start_local",
@@ -363,33 +321,110 @@ def process_sleep():
         "awake_minutes"
     ]
 
-    output = df[output_columns].copy()
+    output = df[columns].copy()
+    output = output.dropna(subset=["date"])
 
-    output_file = OUTPUT_DIR / "sleep_sessions_review.csv"
+    # Use the API record ID to identify a sleep session.
+    # Use timestamps as a fallback if an ID is unavailable.
+    output["record_id"] = output["dataPointName"]
 
-    output.to_csv(
+    missing_id = (
+        output["record_id"].isna()
+        | output["record_id"].astype(str).str.strip().eq("")
+    )
+
+    output.loc[missing_id, "record_id"] = (
+        output.loc[missing_id, "sleep_start_local"].astype(str)
+        + "|"
+        + output.loc[missing_id, "sleep_end_local"].astype(str)
+    )
+
+    # Prefer the latest updated version when duplicate IDs occur.
+    if "sleep.updateTime" in df.columns:
+        update_times = df.loc[output.index, "sleep.updateTime"]
+        output["_update_time"] = update_times
+        output = output.sort_values("_update_time")
+
+    output = output.drop_duplicates(
+        subset=["record_id"],
+        keep="last"
+    )
+
+    output = output.drop(
+        columns=["_update_time"],
+        errors="ignore"
+    )
+
+    output = output.sort_values(
+        ["date", "sleep_start_local"]
+    ).reset_index(drop=True)
+
+    return output
+
+
+# --------------------------------------------------
+# 5. SAVE CUMULATIVE DATASETS
+# --------------------------------------------------
+
+def save_dataset(df, filename):
+
+    output_file = OUTPUT_DIR / filename
+
+    df.to_csv(
         output_file,
         index=False,
         encoding="utf-8-sig"
     )
 
-    print("\nSleep records saved:")
-    print(output_file)
-
-    print("\nSleep record preview:")
-    print(output.to_string(index=False))
+    print(f"Saved: {output_file}")
+    print(f"Rows: {len(df)}")
 
 
-# --------------------------------------------------
-# 10. MAIN
-# --------------------------------------------------
+def main():
+
+    print("Preparing cumulative Fitbit research datasets...")
+
+    # Build cumulative sleep and activity datasets from
+    # the latest complete API exports.
+    sleep = process_sleep()
+    activity = combine_activity()
+
+    # Keep every sleep session, including naps.
+    save_dataset(
+        sleep,
+        "all_sleep_sessions.csv"
+    )
+
+    # One row per local activity date.
+    save_dataset(
+        activity,
+        "all_daily_activity.csv"
+    )
+
+    # Initially use main overnight sleep sessions.
+    main_sleep = sleep[
+        sleep["is_main_sleep"] == True
+    ].copy()
+
+    # Associate activity with the sleep wake-up date.
+    research = main_sleep.merge(
+        activity,
+        on="date",
+        how="left",
+        validate="many_to_one"
+    )
+
+    research = research.sort_values(
+        ["date", "sleep_start_local"]
+    ).reset_index(drop=True)
+
+    save_dataset(
+        research,
+        "research_dataset.csv"
+    )
+
+    print("\nCumulative dataset preparation completed!")
+
 
 if __name__ == "__main__":
-
-    print("Preparing Fitbit research data...")
-
-    combine_activity()
-
-    process_sleep()
-
-    print("\nData preparation completed!")
+    main()

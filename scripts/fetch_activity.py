@@ -19,7 +19,7 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 TOKEN_FILE = Path(
     os.environ.get(
         "GOOGLE_TOKEN_PATH",
-        str(PROJECT_DIR / "credentials" / "token.json")
+        str(PROJECT_DIR / "credentials" / "health_token.json")
     )
 )
 
